@@ -87,7 +87,7 @@ done
   unzip -qo -P "$APT29_ZIP_PASSWORD" "$z" -d "$d"
   find "$d" -type f \( -name '*.cap' -o -name '*.pcap' -o -name '*.pcapng' \) | sort | while read -r p; do
     log="$X/suricata-log"; fresh "$log"
-    suricata -c "$SURI_CONF" -S "$SURI_RULES" -k none -r "$p" -l "$log" \
+    TZ=UTC suricata -c "$SURI_CONF" -S "$SURI_RULES" -k none -r "$p" -l "$log" \
       --set outputs.1.eve-log.types='[alert]' >/dev/null 2>&1 || echo "warn: suricata failed on $p" >&2
     if [ -f "$log/eve.json" ]; then py suricata "$log/eve.json" "$ds/$(basename "$p")" "${z#"$W/src/otrf/"}" "$OUT"; fi
   done

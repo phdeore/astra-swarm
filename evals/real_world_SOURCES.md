@@ -52,8 +52,17 @@ versions it actually used, plus a hash of the ET Open rules file, to `out/tool_v
 
 `collect.sh` checks every pin, extracts each archive into its own empty folder, runs the
 tool and deletes the extraction. `condense.py` (run with `python -I`) keeps one record per
-dataset and rule, with up to three samples. ET Open is not pinned by version (ET
-publishes daily), so a rebuild may yield slightly different network alerts.
+dataset and rule, with the three earliest samples; timestamps are normalised to UTC.
+
+**What a rebuild reproduces.** Host detections and logon events are reproducible: a Linux
+(arm64 and x86-64) rebuild matched the macOS one record for record. Network alerts are
+close but not exact, for two reasons: ET Open is not pinned by version (ET publishes
+daily), and Suricata's offline mode is not fully deterministic for some signatures,
+mostly SMB file-transfer and PsExec ones. Repeated runs with the same rules file, even
+single-threaded and with large memcaps, gave 17–20 hits for one PsExec signature on an APT29
+capture and 1–2 for an SMB signature on a small Covenant capture. Comparing a macOS and a
+Linux rebuild, 354 of 360 network groups matched exactly; the other 6 differed in `count`
+or sample. Rebuilt rows that differ need re-recording.
 
 ## How labels are proposed, then reviewed
 
