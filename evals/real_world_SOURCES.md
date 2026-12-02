@@ -9,9 +9,9 @@ logs and PCAPs are never committed; rebuild them with the commands below.
 | Input | Version | Licence | Used for |
 |---|---|---|---|
 | [OTRF Security-Datasets](https://github.com/OTRF/Security-Datasets) | commit `d9d40ef123d2c87d5d3df28c96bcab4f0faccc87` (2023-09-20) | MIT | Windows host logs (`datasets/atomic/windows/*/host`, plus the Windows host logs of `compound/Log4Shell`, `compound/LSASS_campaign_*` and `compound/apt29`), network captures (`atomic/windows/*/network`, `compound/Log4Shell`, `compound/LSASS_campaign_*`, `compound/apt29/day*/pcaps`) and ATT&CK mappings (`_metadata/*.yaml`) |
-| [Hayabusa](https://github.com/Yamato-Security/hayabusa) | v4.4.0, `hayabusa-4.4.0-mac-aarch64.zip` sha256 `f14ba1242b7fb67fefe02bfc7a3592486458ac853e2925f5b8712725e6253604` | AGPL-3.0 (tool only, run locally; nothing from it is committed) | Sigma/Hayabusa detections over the host logs |
+| [Hayabusa](https://github.com/Yamato-Security/hayabusa) | v4.4.0; the set was built with `hayabusa-4.4.0-mac-aarch64.zip` (sha256 `f14ba124…`). Per-platform checksums are in `scripts/real_world/pins.sh` | AGPL-3.0 (tool only, run locally; nothing from it is committed) | Sigma/Hayabusa detections over the host logs |
 | [hayabusa-rules](https://github.com/Yamato-Security/hayabusa-rules) | commit `58f8f145c65ed0bc0dcf888efde4ca9ca87ba846` (2026-11-10) | [Detection Rule License 1.1](https://github.com/SigmaHQ/Detection-Rule-License) | Rules (Sigma and Hayabusa-native) |
-| [Suricata](https://suricata.io) | 8.0.8 (Homebrew) | GPL-2.0 (tool only, run locally) | IDS alerts over the captures |
+| [Suricata](https://suricata.io) | 8.0.x (the set was built with 8.0.8 from Homebrew) | GPL-2.0 (tool only, run locally) | IDS alerts over the captures |
 | [ET Open](https://rules.emergingthreats.net) | fetched with `suricata-update` on 2026-11-27 | BSD for SIDs 2000000–2099999 ([ET FAQ](https://community.emergingthreats.net/t/frequently-asked-questions/56), [licensing](https://community.emergingthreats.net/t/licensing-of-third-party-rules/2396)) | Only alerts from that SID range are kept |
 
 **Excluded on licence grounds:** phishing corpora such as phishing_pot (CC BY-NC 4.0,
@@ -26,31 +26,43 @@ OTRF data © Open Threat Research Forge, MIT licence.
 
 ## Rebuild
 
-Everything runs in a scratch folder outside the repo, never in CI. The inputs are
-downloaded attack data.
+Runs on macOS or Linux (arm64 or x86-64); on Windows use WSL. Everything runs in a
+scratch folder outside the repo, never in CI, because the inputs are downloaded attack data.
+
+1. Install Suricata 8.0.x yourself. macOS: `brew install suricata`. Ubuntu/Debian:
+   `sudo add-apt-repository ppa:oisf/suricata-stable && sudo apt install suricata` (check
+   `suricata -V` shows 8.0.x). Other systems: <https://docs.suricata.io/en/latest/install.html>.
+2. Run the scripts:
 
 ```sh
-W=~/astra-real-world && mkdir -p $W/{src,tools,out} && cd $W
-git clone --filter=blob:none https://github.com/OTRF/Security-Datasets src/otrf
-git -C src/otrf checkout d9d40ef123d2c87d5d3df28c96bcab4f0faccc87
-curl -LO https://github.com/Yamato-Security/hayabusa/releases/download/v4.4.0/hayabusa-4.4.0-mac-aarch64.zip
-echo "f14ba1242b7fb67fefe02bfc7a3592486458ac853e2925f5b8712725e6253604  hayabusa-4.4.0-mac-aarch64.zip" | shasum -a 256 -c
-unzip -q hayabusa-4.4.0-mac-aarch64.zip -d tools/hayabusa && chmod +x tools/hayabusa/hayabusa-4.4.0-mac-aarch64
-git clone --filter=blob:none https://github.com/Yamato-Security/hayabusa-rules tools/hayabusa-rules
-git -C tools/hayabusa-rules checkout 58f8f145c65ed0bc0dcf888efde4ca9ca87ba846
-brew install suricata && suricata-update -D tools/suricata
-
-cd <repo>
+W=~/astra-real-world
+scripts/real_world/setup.sh $W                                      # downloads + verifies the pins
 scripts/real_world/collect.sh $W                                    # ~20 min, resumable
 python -I scripts/build_real_world_set.py propose --workdir $W      # candidates + auth fixture
 # review evals/real_world_candidates.json (below), then:
 python -I scripts/build_real_world_set.py finalize                  # evals/real_world_set.json
 ```
 
+All pins live in `scripts/real_world/pins.sh`. `setup.sh` clones OTRF and hayabusa-rules at
+their commits, downloads the Hayabusa build for your platform (`mac-aarch64`, `mac-x64`,
+`lin-x64-musl` or `lin-aarch64-musl`; the static musl builds run on any Linux distribution)
+and checks it against the SHA-256 GitHub publishes for that release asset, then fetches ET
+Open with `suricata-update`. It installs nothing system-wide. `collect.sh` writes the tool
+versions it actually used, plus a hash of the ET Open rules file, to `out/tool_versions.txt`.
+
 `collect.sh` checks every pin, extracts each archive into its own empty folder, runs the
 tool and deletes the extraction. `condense.py` (run with `python -I`) keeps one record per
-dataset and rule, with up to three samples. ET Open is not pinned by version (ET
-publishes daily), so a rebuild may yield slightly different network alerts.
+dataset and rule, with the three earliest samples; timestamps are normalised to UTC.
+
+**What a rebuild reproduces.** Host detections and logon events are reproducible: a Linux
+(arm64 and x86-64) rebuild matched the macOS one record for record. Network alerts are
+close but not exact, for two reasons: ET Open is not pinned by version (ET publishes
+daily), and Suricata's offline mode is not fully deterministic for some signatures,
+mostly SMB file-transfer and PsExec ones. Repeated runs with the same rules file, even
+single-threaded and with large memcaps, gave 17–20 hits for one PsExec signature on an APT29
+capture and 1–2 for an SMB signature on a small Covenant capture. Comparing a macOS and a
+Linux rebuild, 354 of 360 network groups matched exactly; the other 6 differed in `count`
+or sample. Rebuilt rows that differ need re-recording.
 
 ## How labels are proposed, then reviewed
 

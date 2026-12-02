@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 MAX_SAMPLES = 3
@@ -47,15 +48,43 @@ def _rows(path: Path):
                 continue
 
 
-def _merge(groups: dict, key, base: dict, ts: str, sample: dict) -> None:
+def _utc(ts) -> str:
+    """ISO-8601 in UTC with microseconds and a Z suffix, so output doesn't depend on the
+    machine's timezone (Suricata writes local time) and strings sort chronologically."""
+    if not ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(str(ts), "%Y-%m-%dT%H:%M:%S.%f%z")
+        except ValueError:
+            return str(ts)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _merge(groups: dict, key, base: dict, sample: dict) -> None:
+    """Count a hit and keep the earliest MAX_SAMPLES samples (by time, then content), so the
+    same events always give the same samples whatever order a multi-threaded tool emits."""
+    sample["ts"] = ts = _utc(sample.get("ts"))
     g = groups.get(key)
     if g is None:
         g = groups[key] = {**base, "count": 0, "first_ts": ts, "last_ts": ts, "samples": []}
     g["count"] += 1
     g["first_ts"] = min(g["first_ts"], ts)
     g["last_ts"] = max(g["last_ts"], ts)
-    if len(g["samples"]) < MAX_SAMPLES:
-        g["samples"].append(sample)
+    g["samples"].append(sample)
+    if len(g["samples"]) > MAX_SAMPLES:
+        g["samples"].sort(key=lambda x: (x["ts"], json.dumps(x, sort_keys=True)))
+        g["samples"].pop()
+
+
+def _finish(groups: dict) -> list[dict]:
+    for g in groups.values():
+        g["samples"].sort(key=lambda x: (x["ts"], json.dumps(x, sort_keys=True)))
+    return sorted(groups.values(), key=lambda g: str(g.get("rule_id") or g.get("sid")))
 
 
 def _raw_auth_record(ev: dict) -> dict | None:
@@ -75,7 +104,7 @@ def _raw_auth_record(ev: dict) -> dict | None:
     src = str(ev.get("IpAddress") or ev.get("Workstation") or "-").removeprefix("::ffff:")
     failed = eid in (4625, 4771) or (eid in (4768, 4769, 4776) and str(ev.get("Status", "0x0")) not in ("0x0", "0"))
     return {
-        "ts": ev.get("@timestamp") or ev.get("TimeCreated") or "",
+        "ts": _utc(ev.get("@timestamp") or ev.get("TimeCreated")),
         "user": user,
         "domain": domain,
         "src_ip": src,
@@ -128,8 +157,8 @@ def condense_hayabusa(path: Path, dataset: str, source: str):
             "record_id": row.get("RecordID"),
             "details": _clip(row.get("Details") or {}),
         }
-        _merge(groups, rule_id, base, sample["ts"], sample)
-    return list(groups.values()), []
+        _merge(groups, rule_id, base, sample)
+    return _finish(groups), []
 
 
 def condense_suricata(path: Path, dataset: str, source: str):
@@ -151,7 +180,8 @@ def condense_suricata(path: Path, dataset: str, source: str):
             "signature": a.get("signature", ""),
             "category": a.get("category", ""),
             "severity": a.get("severity"),
-            "metadata": _clip(a.get("metadata") or {}),
+            # Sorted: ET rule downloads list the same metadata values in varying order.
+            "metadata": _clip({k: sorted(v) if isinstance(v, list) else v for k, v in (a.get("metadata") or {}).items()}),
         }
         sample = {
             "ts": ev.get("timestamp", ""),
@@ -166,8 +196,8 @@ def condense_suricata(path: Path, dataset: str, source: str):
         for proto in ("http", "tls", "dns", "smb"):
             if proto in ev:
                 sample[proto] = _clip(ev[proto])
-        _merge(groups, sid, base, sample["ts"], sample)
-    return list(groups.values()), []
+        _merge(groups, sid, base, sample)
+    return _finish(groups), []
 
 
 def _append(path: Path, rows: list[dict]) -> None:
