@@ -12,8 +12,13 @@ evals/label_mapping.json, and writes:
   (``label_origin: "proposed"``) for a human to review;
 * evals/real_world_auth_logs.json: the ITDR auth-log fixture for those alerts.
 
-Phase 2 (review): edit the candidates file. For each row you accept, correct the
-labels and set ``label_origin`` to ``"human"``; set ``"rejected"`` to drop it.
+Phase 2 (review):
+
+    python -I scripts/build_real_world_set.py review
+
+shows each unreviewed candidate, lets you accept, edit or reject it, asks for your own
+notes, and saves after every row (stop with q and re-run to resume). Editing the
+candidates file by hand works too: set ``label_origin`` to ``"human"`` or ``"rejected"``.
 
 Phase 2 (finalize):
 
@@ -510,6 +515,90 @@ REQUIRED = ("alert", "expected_routing", "expected_severity", "expected_escalati
             "expected_workers_contains", "label_notes")
 
 
+SEVERITIES = tuple(SEVERITY_RANK)
+WORKERS = ("enrichment", "itdr_specialist", "soc_analyst")
+
+
+def _save_candidates(rows: list[dict]) -> None:
+    tmp = CANDIDATES_PATH.with_suffix(".tmp")
+    _write(tmp, rows)
+    tmp.replace(CANDIDATES_PATH)
+
+
+def _show(r: dict, n: int, total: int, out) -> None:
+    src = r["source"]
+    try:
+        alert = json.dumps(json.loads(r["alert"]), indent=2, ensure_ascii=False)
+    except json.JSONDecodeError:
+        alert = r["alert"]  # fast.log line
+    print(f"\n{'=' * 78}\n[{n}/{total}] {src['tool']}: {src['rule']}  ({src['dataset']})", file=out)
+    print(f"OTRF {src.get('otrf_id') or '-'}  {src['archive']}\n{'-' * 78}\n{alert}\n{'-' * 78}", file=out)
+    print(f"{r['label_notes']}\nproposed: routing={r['expected_routing']} verdict={r.get('proposed_verdict')} "
+          f"severity={r['expected_severity']} escalation={r['expected_escalation']} "
+          f"workers={','.join(r['expected_workers_contains'])}", file=out)
+
+
+def _ask(prompt: str, choices: tuple[str, ...], default: str, ask) -> str:
+    while True:
+        ans = ask(f"{prompt} [{'/'.join(choices)}] ({default}): ").strip() or default
+        if ans in choices:
+            return ans
+
+
+def _edit(r: dict, classes: tuple[str, ...], ask, out) -> None:
+    old_routing = r["expected_routing"]
+    r["expected_routing"] = _ask("routing", classes, old_routing, ask)
+    r["proposed_verdict"] = _ask("verdict", ("malicious", "benign"), r.get("proposed_verdict", "malicious"), ask)
+    r["expected_severity"] = _ask("severity", SEVERITIES, r["expected_severity"], ask)
+    r["expected_escalation"] = r["expected_severity"] in ESCALATING
+    workers = [w for w in r["expected_workers_contains"] if w != "itdr_specialist"]
+    if r["expected_routing"] == "identity_auth":
+        workers.insert(1, "itdr_specialist")
+    while True:
+        ans = ask(f"workers ({','.join(workers)}): ").strip()
+        chosen = [w.strip() for w in ans.split(",") if w.strip()] if ans else workers
+        if "enrichment" in chosen and set(chosen) <= set(WORKERS):
+            r["expected_workers_contains"] = [w for w in WORKERS if w in chosen]
+            break
+        print(f"workers must include enrichment and be from {', '.join(WORKERS)}", file=out)
+    print(f"escalation={r['expected_escalation']} (follows severity)", file=out)
+
+
+def cmd_review(args, ask=input, out=sys.stdout) -> int:
+    mapping = json.loads(MAPPING_PATH.read_text())
+    classes = tuple(mapping["selection"]["classes"])
+    rows = json.loads(CANDIDATES_PATH.read_text())
+    todo = [i for i, r in enumerate(rows) if r.get("label_origin") == "proposed"]
+    print(f"{len(todo)} of {len(rows)} candidates to review. a=accept labels, e=edit labels, "
+          "r=reject, s=skip for now, q=save and quit", file=out)
+    for n, i in enumerate(todo, 1):
+        r = rows[i]
+        _show(r, n, len(todo), out)
+        try:
+            action = _ask("action", ("a", "e", "r", "s", "q"), "a", ask)
+            if action == "q":
+                break
+            if action == "s":
+                continue
+            if action == "e":
+                _edit(r, classes, ask, out)
+            note = ""
+            while not note or note.upper().startswith("PROPOSED"):
+                note = ask("your notes (why this label / why rejected): ").strip()
+        except EOFError:
+            break
+        r["label_notes"] = note
+        r["label_origin"] = "rejected" if action == "r" else "human"
+        _save_candidates(rows)
+    by = Counter(r.get("label_origin") for r in rows)
+    print(f"\nsaved: human={by['human']} rejected={by['rejected']} proposed={by['proposed']}", file=out)
+    kept = Counter(r["expected_routing"] for r in rows if r.get("label_origin") == "human")
+    print("kept per class: " + ", ".join(f"{c}={kept[c]}" for c in classes), file=out)
+    if not by["proposed"]:
+        print("next: python -I scripts/build_real_world_set.py finalize", file=out)
+    return 0
+
+
 def cmd_finalize(args) -> int:
     mapping = json.loads(MAPPING_PATH.read_text())
     rows = json.loads(CANDIDATES_PATH.read_text())
@@ -523,6 +612,10 @@ def cmd_finalize(args) -> int:
             problems.append(f"row {i}: escalation must be true exactly for high/critical severity")
         elif (why := check_alert(r["alert"], mapping)):
             problems.append(f"row {i}: {why}")
+        elif r["expected_routing"] not in mapping["selection"]["classes"]:
+            problems.append(f"row {i}: unknown routing {r['expected_routing']!r}")
+        elif "enrichment" not in r["expected_workers_contains"] or not set(r["expected_workers_contains"]) <= set(WORKERS):
+            problems.append(f"row {i}: workers must include enrichment and come from {WORKERS}")
         elif r["label_notes"].startswith("PROPOSED"):
             problems.append(f"row {i}: label_notes still says PROPOSED; write the reviewer's reasoning")
     if problems:
@@ -543,9 +636,10 @@ def main(argv=None) -> int:
     pp = sub.add_parser("propose", help="build candidates from collect.sh output")
     pp.add_argument("--workdir", default="~/astra-real-world")
     pp.add_argument("--force", action="store_true", help="overwrite reviewed candidates")
+    sub.add_parser("review", help="accept, edit or reject candidates interactively")
     sub.add_parser("finalize", help="write the human-reviewed rows to the eval set")
     args = p.parse_args(argv)
-    return cmd_propose(args) if args.cmd == "propose" else cmd_finalize(args)
+    return {"propose": cmd_propose, "review": cmd_review, "finalize": cmd_finalize}[args.cmd](args)
 
 
 if __name__ == "__main__":
