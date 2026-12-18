@@ -164,6 +164,31 @@ def test_finalize_keeps_only_reviewed_consistent_rows(tmp_path, monkeypatch):
     assert b.main(["finalize"]) == 1
 
 
+def test_review_records_decisions_and_saves_as_it_goes(tmp_path, monkeypatch):
+    row = {"alert": json.dumps({"rule": "x"}), "expected_routing": "malware", "expected_severity": "low",
+           "expected_escalation": False, "expected_workers_contains": ["enrichment"],
+           "label_notes": "PROPOSED (benign): ...", "label_origin": "proposed", "proposed_verdict": "benign",
+           "source": {"tool": "hayabusa", "rule": "x", "dataset": "host/d", "archive": "a.zip"}}
+    monkeypatch.setattr(b, "CANDIDATES_PATH", tmp_path / "c.json")
+    (tmp_path / "c.json").write_text(json.dumps([row, row, row, row]))
+    answers = iter([
+        "", "PROPOSED again", "lab noise, low",                     # accept; notes must not say PROPOSED
+        "e", "identity_auth", "malicious", "high", "", "real kerberoast",  # edit
+        "r", "duplicate of row 1",                                   # reject
+        "q",                                                         # quit before row 4
+    ])
+    out = tmp_path / "out.txt"
+    with out.open("w") as fh:
+        assert b.cmd_review(None, ask=lambda _: next(answers), out=fh) == 0
+    rows = json.loads((tmp_path / "c.json").read_text())
+    assert [r["label_origin"] for r in rows] == ["human", "human", "rejected", "proposed"]
+    assert rows[0]["label_notes"] == "lab noise, low" and rows[0]["expected_routing"] == "malware"
+    edited = rows[1]
+    assert (edited["expected_routing"], edited["expected_severity"], edited["expected_escalation"]) == ("identity_auth", "high", True)
+    assert edited["expected_workers_contains"] == ["enrichment", "itdr_specialist"]
+    assert "human=2 rejected=1 proposed=1" in out.read_text()
+
+
 # --- Committed set ----------------------------------------------------------------------------
 
 FINAL = ROOT / "evals" / "real_world_set.json"

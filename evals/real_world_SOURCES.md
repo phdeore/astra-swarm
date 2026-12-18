@@ -39,7 +39,7 @@ W=~/astra-real-world
 scripts/real_world/setup.sh $W                                      # downloads + verifies the pins
 scripts/real_world/collect.sh $W                                    # ~20 min, resumable
 python -I scripts/build_real_world_set.py propose --workdir $W      # candidates + auth fixture
-# review evals/real_world_candidates.json (below), then:
+python -I scripts/build_real_world_set.py review                    # human review (below); resumable
 python -I scripts/build_real_world_set.py finalize                  # evals/real_world_set.json
 ```
 
@@ -87,10 +87,15 @@ or sample. Rebuilt rows that differ need re-recording.
   class first. Hayabusa `informational` hits are event telemetry, not alerts, and are skipped. Alerts over 2000 characters, or ones that trip the input guardrails,
   are dropped.
 
-**Review.** In `evals/real_world_candidates.json`, for each row: read the alert, fix any
-label, replace `label_notes` with your own reasoning, and set `label_origin` to `"human"`
-(keep) or `"rejected"` (drop). `finalize` keeps only `human` rows and rejects rows whose
-escalation disagrees with severity or whose notes still start with `PROPOSED`.
+**Review.** `python -I scripts/build_real_world_set.py review` shows each unreviewed
+candidate (the alert, its OTRF dataset and the proposed labels) and asks you to accept the
+labels, edit them, reject the row or skip it. Every kept or rejected row needs your own
+notes. Escalation always follows severity. Progress is saved after each row, so you can
+quit with `q` and re-run to resume. You can also edit `evals/real_world_candidates.json` by
+hand: fix the labels, replace `label_notes` and set `label_origin` to `"human"` (keep) or
+`"rejected"` (drop). `finalize` keeps only `human` rows and refuses rows whose escalation
+disagrees with severity, whose routing or workers are invalid, or whose notes still start
+with `PROPOSED`.
 
 ## Caveats
 
